@@ -64,6 +64,15 @@ jobs:
             python video_worker.py --once --out videos --size 720x1280
           fi
 
+      - name: Uniqualize Trial Reels
+        if: ${{ !inputs.demo }}
+        continue-on-error: true
+        env:
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
+          DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+          PYTHONIOENCODING: utf-8
+        run: python trial_worker.py --once
+
       - name: Keep demo video
         if: ${{ inputs.demo }}
         uses: actions/upload-artifact@v4
