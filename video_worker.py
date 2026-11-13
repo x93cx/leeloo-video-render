@@ -98,7 +98,7 @@ def _clean(cell: str) -> str:
 
 
 def detect_language(md: str) -> str:
-    m = re.search(r"ЯЗ[ЫИ]К:\s*\**\s*(UA|RU|EN)", md, re.I)
+    m = re.search(r"(?:ЯЗ[ЫИ]К|МОВА|LANGUAGE):\s*\**\s*(UA|RU|EN)", md, re.I)
     if m:
         return {"UA": "uk", "RU": "ru", "EN": "en"}[m.group(1).upper()]
     return "ru" if re.search(r"[ыэъё]", md) else "uk"
@@ -106,7 +106,8 @@ def detect_language(md: str) -> str:
 
 def parse_scenes(md: str) -> list[Scene]:
     """Перша таблиця сценарію: колонки час / на екрані / говорить / візуал (RU або UA заголовки)."""
-    part = md.split("СЦЕНАРИЙ", 1)[-1] if "СЦЕНАРИЙ" in md else md
+    marker = next((k for k in ("СЦЕНАРИЙ", "СЦЕНАРІЙ", "SCRIPT") if k in md), None)
+    part = md.split(marker, 1)[-1] if marker else md
     lines = [l.strip() for l in part.splitlines()]
     scenes: list[Scene] = []
     header: list[str] | None = None
@@ -118,13 +119,17 @@ def parse_scenes(md: str) -> list[Scene]:
         cells = [c.strip() for c in line.strip("|").split("|")]
         low = [c.lower() for c in cells]
         if header is None:
-            if any(k in " ".join(low) for k in ("время", "час")) and any(k in " ".join(low) for k in ("говор", "озвуч")):
+            joined = " ".join(low)
+            if any(k in joined for k in ("время", "час", "time")) and any(k in joined for k in ("говор", "озвуч", "says", "voice", "vo")):
                 header = low
             continue
         if set("".join(cells)) <= set("-: "):
             continue
         col = lambda *keys: next((i for i, h in enumerate(header) if any(k in h for k in keys)), None)  # noqa: E731
-        it, isc, iv, ib = col("время", "час"), col("экран", "екран"), col("говор", "озвуч"), col("b-roll", "визуал", "візуал")
+        it = col("время", "час", "time")
+        isc = col("экран", "екран", "on screen", "on-screen", "screen text")
+        iv = col("говор", "озвуч", "says", "voice", "vo")
+        ib = col("b-roll", "визуал", "візуал", "visual")
         get = lambda i: _clean(cells[i]) if i is not None and i < len(cells) else ""  # noqa: E731
         nums = [float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d+)?", get(it))]
         start, end = (nums[0], nums[1]) if len(nums) >= 2 else ((scenes[-1].end if scenes else 0.0), (scenes[-1].end if scenes else 0.0) + 4)
