@@ -835,17 +835,67 @@ SFX = {  # синтезовані звуки без авторських пра�
 }
 
 
+# Реальні записи CC0 (sfx/, див. sfx/CREDITS.md) замість синтезу: роль → файли, повтори чергуються.
+# (файли, найбільша тривалість, гучність у дБ відносно піку −1 dBFS)
+REAL_SFX = {
+    "whoosh": (["ov_whoosh_1", "ov_swoosh_1", "ov_whoosh_2", "ov_swoosh_2"], 0.9, -9),
+    "impact": (["ov_impact_1", "ov_boom_1", "ov_impact_2", "ov_boom_2"], 1.6, -8),
+    "pop": (["ov_pop_1", "ov_pop_2", "ov_click_1", "ov_click_2"], 0.35, -12),
+}
+SFX_DIR = Path(__file__).with_name("sfx")
+
+
+def sfx_files(work: Path) -> dict[str, list[Path]]:
+    """Готує звуки для ролі: реальні записи (обрізані, з м'яким згасанням), а якщо їх немає — синтез."""
+    out: dict[str, list[Path]] = {}
+    for name, (d, expr, filt) in SFX.items():
+        real = [SFX_DIR / f"{f}.wav" for f in REAL_SFX.get(name, ([], 0, 0))[0] if (SFX_DIR / f"{f}.wav").exists()]
+        if real and not os.environ.get("SYNTH_SFX"):
+            _, max_d, db = REAL_SFX[name]
+            out[name] = []
+            for k, src in enumerate(real):
+                dst = work / f"sfx_{name}_{k}.wav"
+                run([ffmpeg(), "-y", "-i", str(src), "-af",
+                     f"atrim=0:{max_d},afade=t=out:st={max_d * 0.6:.2f}:d={max_d * 0.4:.2f},volume={db}dB,aresample=44100",
+                     "-ac", "2", str(dst)])
+                out[name].append(dst)
+        else:
+            dst = work / f"sfx_{name}.wav"
+            run([ffmpeg(), "-y", "-f", "lavfi", "-i", f"aevalsrc=exprs='{expr}':s=44100:d={d}", "-af", filt, "-ac", "2", str(dst)])
+            out[name] = [dst]
+    return out
+
+
+def loudnorm_2pass(src: Path, dst: Path, i: float = -14.0, tp: float = -1.5, lra: float = 11.0) -> None:
+    """Гучність −14 LUFS / true peak −1.5 dBTP: перший прохід міряє, другий виправляє лінійно (без «накачування»)."""
+    target = f"I={i}:TP={tp}:LRA={lra}"
+    p = subprocess.run([ffmpeg(), "-hide_banner", "-i", str(src), "-af", f"loudnorm={target}:print_format=json", "-f", "null", "-"],
+                       capture_output=True, text=True, errors="replace")
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", p.stderr)
+    af = f"loudnorm={target}"
+    if m:
+        try:
+            j = json.loads(m.group(0))
+            if all(k in j and j[k] not in ("-inf", "inf") for k in ("input_i", "input_tp", "input_lra", "input_thresh")):
+                af += (f":measured_I={j['input_i']}:measured_TP={j['input_tp']}:measured_LRA={j['input_lra']}"
+                       f":measured_thresh={j['input_thresh']}:offset={j.get('target_offset', 0)}:linear=true")
+        except ValueError:
+            pass
+    run([ffmpeg(), "-y", "-i", str(src), "-af", f"{af},aresample=44100", "-c:a", "aac", "-b:a", "160k", str(dst)])
+
+
 def sfx_track(events: list[tuple[float, str]], total: float, work: Path) -> Path | None:
     """Звукові ефекти на таймлайні: [(секунда, назва)] → один WAV на всю довжину ролика."""
     if not events:
         return None
-    for name, (d, expr, filt) in SFX.items():
-        run([ffmpeg(), "-y", "-f", "lavfi", "-i", f"aevalsrc=exprs='{expr}':s=44100:d={d}", "-af", filt, "-ac", "2",
-             str(work / f"sfx_{name}.wav")])
+    files = sfx_files(work)
     events = sorted((max(0.0, a), n) for a, n in events)[:40]
     inputs, chain = [], []
+    used: dict[str, int] = {}
     for k, (a, n) in enumerate(events):
-        inputs += ["-i", str(work / f"sfx_{n}.wav")]
+        variants = files.get(n) or files["pop"]
+        inputs += ["-i", str(variants[used.get(n, 0) % len(variants)])]
+        used[n] = used.get(n, 0) + 1
         ms = int(a * 1000)
         chain.append(f"[{k}:a]adelay={ms}|{ms}[s{k}]")
     chain.append("".join(f"[s{k}]" for k in range(len(events))) + f"amix=inputs={len(events)}:normalize=0,"
@@ -954,6 +1004,10 @@ def caption_font(font: str | None) -> Path:
     """Жирний шрифт з кирилицею для субтитрів: Montserrat (якщо встановлений), Arial Black, DejaVu Sans Bold."""
     if font:
         return Path(font)
+    # Спершу шрифти з репозиторію (fonts/, OFL): однаковий вигляд локально й на GitHub Actions.
+    own = Path(__file__).with_name("fonts") / "Montserrat-Black.ttf"
+    if own.exists():
+        return own
     roots = [Path("/usr/share/fonts"), Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts", Path("/Library/Fonts")]
     for pat in ("Montserrat-Black.*", "Montserrat-ExtraBold.*", "ariblk.ttf", "Arial Black.ttf", "DejaVuSans-Bold.ttf"):
         for r in roots:
@@ -1251,7 +1305,8 @@ def produce(md: str, out_path: Path, chat: object | None, media: object, size: t
         inputs, chain, parts = ["-i", str(work / "voice.wav")], [], []
         if music_label:
             inputs += ["-i", str(music)]
-            chain += ["[0:a]asplit=2[v1][v2]", "[1:a]volume=0.32[m]",
+            # Музика ~−20 дБ під голосом з ducking (правила саунддизайну elite-video-editor).
+            chain += ["[0:a]asplit=2[v1][v2]", "[1:a]volume=0.2[m]",
                       "[m][v1]sidechaincompress=threshold=0.02:ratio=10:attack=10:release=380[md]"]
             parts += ["[v2]", "[md]"]
         else:
@@ -1261,7 +1316,10 @@ def produce(md: str, out_path: Path, chat: object | None, media: object, size: t
             chain.append(f"[{len(inputs) // 2 - 1}:a]volume=0.5[fx]")
             parts.append("[fx]")
         chain.append("".join(parts) + f"amix=inputs={len(parts)}:duration=first:normalize=0,alimiter=limit=0.95[a]")
-        run([ffmpeg(), "-y", *inputs, "-filter_complex", ";".join(chain), "-map", "[a]", "-c:a", "aac", "-b:a", "160k", str(mix)])
+        raw = work / "mix_raw.wav"
+        run([ffmpeg(), "-y", *inputs, "-filter_complex", ";".join(chain), "-map", "[a]", "-c:a", "pcm_s16le", str(raw)])
+        # Після зведення — гучність стандарту соцмереж: −14 LUFS, true peak ≤ −1 dBTP (два проходи loudnorm).
+        loudnorm_2pass(raw, mix)
 
         report(90, "Склеюю відео й субтитри")
         (work / "v.txt").write_text("".join(f"file '{p.as_posix()}'\n" for p in shots), encoding="utf-8")
