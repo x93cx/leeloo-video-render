@@ -1,0 +1,54 @@
+# Автопошук Віральної фабрики: раз на годину будить дашборд (дія autosearch_tick).
+# Уся логіка — на дашборді: якщо автопошук вимкнено в «Налаштуваннях», тік нічого не робить.
+# Перенесено з x93cx/leeloo-video-studio (30.11.2026): там розклад GitHub не спрацьовував.
+# Репозиторій публічний — у лог пишемо лише ok / skipped / more, без відповіді дашборду.
+# Секрети ті самі, що для рендера:
+#   DASHBOARD_URL   — адреса дашборду (…/viral)
+#   DASHBOARD_TOKEN — токен імпорту дашборду
+name: Autosearch tick
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 * * * *"
+
+concurrency:
+  group: autosearch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Tick until no work left (max ~10 min)
+        env:
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
+          DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+        run: |
+          set -u
+          if [ -z "${DASHBOARD_URL}" ] || [ -z "${DASHBOARD_TOKEN}" ]; then
+            echo "Немає секретів DASHBOARD_URL / DASHBOARD_TOKEN"; exit 1
+          fi
+          url="${DASHBOARD_URL%/}/api/index.php?action=autosearch_tick"
+          end=$(( $(date +%s) + 600 ))
+          n=0
+          while [ "$(date +%s)" -lt "$end" ]; do
+            n=$((n+1))
+            resp=$(curl -sS --max-time 150 -X POST "$url" \
+              -H "X-Api-Token: ${DASHBOARD_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -H "User-Agent: leeloo-autosearch/1.0" \
+              -d '{"trigger":"schedule"}') || { echo "tick $n: мережа/таймаут"; sleep 20; continue; }
+            summary=$(echo "$resp" | python3 -c 'import json,sys
+          try:
+              d=json.load(sys.stdin); t=d.get("tick") or d
+              print("ok=%s skipped=%s more=%s" % (bool(d.get("ok")), t.get("skipped"), bool(t.get("more"))))
+          except Exception:
+              print("ok=False skipped=bad_json more=False")')
+            echo "tick $n: $summary"
+            case "$summary" in *"ok=True"*"more=True"*) sleep 3 ;; *) break ;; esac
+          done
